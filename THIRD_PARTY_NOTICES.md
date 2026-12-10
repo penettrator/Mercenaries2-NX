@@ -12,6 +12,7 @@ The port's own code is under GPL-3.0 (`LICENSE`).
 | Horizon (Switch) layer of the SDK by [StevensND](https://github.com/StevensND) ([NFSMW-NX](https://github.com/StevensND/NFSMW-NX)) | Guest memory, exception handling, threading, input, audio, presentation | BSD-3-Clause (as part of the SDK) |
 | [project8-sw](https://github.com/R-drg/project8-sw) and [the-simpsons-game-nx](https://github.com/R-drg/the-simpsons-game-nx) by R-drg | Base of the native renderer (Xbox 360 GPU commands to Vulkan) | GPL-3.0 |
 | [mesa-switch](https://github.com/danfromtico/mesa-switch) by danfromtico, on top of [Mesa](https://mesa3d.org) | Vulkan driver (NVK) and shader compiler (NAK) for Horizon, linked into the NRO | MIT (Mesa's licenses per file) |
+| [Turbo Switch Vulkan](https://github.com/kkozhelin/turbo-switch-vulkan) by kkozhelin | Optimized Mesa NVK driver linked into the 0.3.0 Preview NRO (Turbo v10, standard build from v2.0) | MIT (upstream components retain their licenses) |
 | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | EASU/RCAS upscale shader | MIT |
 
 ## Libraries in the NRO

@@ -2,6 +2,8 @@
 
 ## Кандидат 0.3.0
 
+- Для оптимизации рендера на Switch порт перешёл на Mesa NVK Turbo v10, вариант standard из [Turbo Switch Vulkan 2.0 от kkozhelin](https://github.com/kkozhelin/turbo-switch-vulkan).
+
 - Обновлены Mega-Batch 1 и 2. Сборка с профилями PGO для 163 из 165 единиц трансляции проверена на Switch.
 - Добавлена проверка пропущенных сроков обновления текстур через параметр `mercs2_native_texture_catchup`. В обычной игре отмечена одна вспышка асфальта. Остаточное мерцание остаётся открытым.
 

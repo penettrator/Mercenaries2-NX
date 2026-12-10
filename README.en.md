@@ -2,11 +2,15 @@
 
 [Русский](README.md)
 
-Port author: [penettrator](https://github.com/penettrator). Support: [Boosty](https://boosty.to/itgenius). Donations help fund new ports.
+This release is based on the author's source code: https://github.com/penettrator
+
+You can support the author on [Boosty](https://boosty.to/itgenius).
 
 A native port of the Xbox 360 version of Mercenaries 2: World in Flames to Nintendo Switch: PowerPC-to-ARM64 static recompilation with ReXGlue and a native Vulkan renderer using NVK/Mesa. You need your own official copy; public port downloads do not include game data or game shader caches.
 
 ## Changes
+
+In [0.3.0 Preview](https://github.com/penettrator/Mercenaries2-NX/releases/tag/v0.3.0), the port switched to the optimized Mesa NVK Turbo v10 driver, using the standard build of [Turbo Switch Vulkan 2.0 by kkozhelin](https://github.com/kkozhelin/turbo-switch-vulkan).
 
 - Optimized native CPU table helpers and renderer work, with PGO.
 - Reduced repeated texture allocations and added bounded material/image caches.

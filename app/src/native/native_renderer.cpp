@@ -239,6 +239,9 @@ REXCVAR_DEFINE_BOOL(mercs2_native_water_lod_probe, false, "Mercs2",
 REXCVAR_DEFINE_BOOL(mercs2_native_async_pipelines, true, "Mercs2",
                     "Native renderer: compile new pipelines on a worker thread and skip the "
                     "draws that need them until they are ready, instead of stalling the frame");
+REXCVAR_DEFINE_BOOL(mercs2_native_diag_mega1, false, "Mercs2",
+                    "Diagnostic: report draw/index fastpaths and G1/G2 counts via WARN every 10s")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace mercs2::native {
 namespace shaders {
@@ -994,6 +997,9 @@ struct Renderer::Impl {
     float bias_constant = 0.0f, bias_slope = 0.0f;
     float blend_constants[4] = {};
     uint32_t stencil[6] = {};
+#if MERCENARIES2_DRAW_FASTPATHS
+    uint32_t texture_slot_mask = 0;
+#endif
   };
   DrawSetup setup;
   std::unordered_map<uint64_t, DrawSetup> setup_cache;
@@ -1083,6 +1089,88 @@ struct Renderer::Impl {
     void* textures[24] = {};
   };
   FlatMap64<TextureBindings> tb_cache;
+#if MERCENARIES2_DRAW_FASTPATHS
+  struct LastTextureBinding {
+    bool valid = false;
+    const VulkanShader* vs = nullptr;
+    const VulkanShader* ps = nullptr;
+    const PipelineLayout* layout = nullptr;
+    uint64_t frame = 0;
+    uint64_t submission = 0;
+    uint64_t set_generation = 0;
+    uint64_t answers_epoch = 0;
+    uint64_t views_epoch = 0;
+    uint32_t slot_mask = 0;
+    uint32_t used_mask = 0;
+    VkDescriptorSet sets[2] = {};
+  };
+  LastTextureBinding last_tb;
+  struct LastIndexBuffer {
+    bool valid = false;
+    uint32_t dma_base = 0;
+    uint32_t bytes = 0;
+    xenos::Endian index_endian = xenos::Endian::kNone;
+    bool reset_enabled = false;
+    uint32_t reset_index = 0;
+    uint64_t frame = 0;
+    uint64_t submission = 0;
+    uint64_t stream_pos = 0;
+    VkDeviceSize index_offset = 0;
+  };
+  LastIndexBuffer last_ib;
+  uint64_t tb_fast_hits = 0, tb_fast_misses = 0;
+  uint64_t ib_fast_hits = 0, ib_fast_misses = 0;
+#endif
+  bool diag_mega1_enabled = false;
+  bool diag_frame_had_water = false;
+  bool diag_frame_had_refl = false;
+  bool diag_frame_had_p320 = false;
+  uint32_t diag_frame_refl_draws = 0;
+  uint32_t diag_frame_p320_draws = 0;
+  uint64_t diag_mega1_last_ns = 0;
+  uint64_t diag_frames = 0, diag_refl_frames = 0, diag_water_frames = 0;
+  uint64_t diag_refl_no_water_frames = 0, diag_refl_no_water_draws = 0;
+  uint64_t diag_p320_frames = 0, diag_p320_no_water_frames = 0, diag_p320_no_water_draws = 0;
+  void ReportMega1Diag() {
+    if (diag_mega1_enabled) {
+      ++diag_frames;
+      if (diag_frame_had_water) ++diag_water_frames;
+      if (diag_frame_had_refl) {
+        ++diag_refl_frames;
+        if (!diag_frame_had_water) {
+          ++diag_refl_no_water_frames;
+          diag_refl_no_water_draws += diag_frame_refl_draws;
+        }
+      }
+      if (diag_frame_had_p320) {
+        ++diag_p320_frames;
+        if (!diag_frame_had_water) {
+          ++diag_p320_no_water_frames;
+          diag_p320_no_water_draws += diag_frame_p320_draws;
+        }
+      }
+    }
+    diag_frame_had_water = false;
+    diag_frame_had_refl = false;
+    diag_frame_had_p320 = false;
+    diag_frame_refl_draws = 0;
+    diag_frame_p320_draws = 0;
+    if (!diag_mega1_enabled) return;
+    const uint64_t now = NowNs();
+    if (!diag_mega1_last_ns) diag_mega1_last_ns = now;
+    if (now - diag_mega1_last_ns < 10000000000ull) return;
+    diag_mega1_last_ns = now;
+#if MERCENARIES2_DRAW_FASTPATHS
+    REXLOG_WARN("PERF: mega1_draw tb_hit={} tb_miss={} ib_hit={} ib_miss={}",
+                tb_fast_hits, tb_fast_misses, ib_fast_hits, ib_fast_misses);
+#endif
+    REXLOG_WARN("PERF: g1_diag frames={} refl={} water={} refl_no_water={} wasted_draws={} "
+                "p320_frames={} p320_no_water={} p320_wasted_draws={} refl_known={}",
+                diag_frames, diag_refl_frames, diag_water_frames,
+                diag_refl_no_water_frames, diag_refl_no_water_draws,
+                diag_p320_frames, diag_p320_no_water_frames, diag_p320_no_water_draws,
+                reflection_color_known ? 1 : 0);
+  }
 
   // What each fetch slot last resolved to, this frame and submission: most
   // binding rebuilds change one or two slots of several.
@@ -1875,6 +1963,38 @@ struct Renderer::Impl {
                   k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], k[9], k[10], k[11],
                   b.count, b.pixels);
     }
+    if (diag_mega1_enabled) {
+      uint64_t color_resolves = 0, zero_copy_same_fmt = 0, zero_copy_with_clear = 0;
+      std::array<size_t, 128> order{};
+      for (size_t i = 0; i < resolve_probe.used; ++i) {
+        order[i] = i;
+        const auto& b = resolve_probe.buckets[i];
+        const auto& k = b.key;
+        if (k[0] == 1 || k[0] == 4 || k[0] == 5 || k[0] == 6) {
+          color_resolves += b.count;
+          if (k[0] == 1 && k[3] == k[4] && k[5] == 1 && k[6] == 1 && k[7] == 0 &&
+              k[8] == 0x3F800000ull && k[9] == 0) {
+            zero_copy_same_fmt += b.count;
+            if ((k[11] & 2ull) != 0) zero_copy_with_clear += b.count;
+          }
+        }
+      }
+      std::sort(order.begin(), order.begin() + resolve_probe.used,
+                [&](size_t a, size_t b) {
+                  return resolve_probe.buckets[a].count > resolve_probe.buckets[b].count;
+                });
+      REXLOG_WARN("PERF: g2_resolve_diag frames={} color_resolves={} zero_copy_same_fmt={} "
+                  "zero_copy_with_clear={} buckets={} overflow={}",
+                  resolve_probe_frames, color_resolves, zero_copy_same_fmt,
+                  zero_copy_with_clear, resolve_probe.used, resolve_probe.overflow_count);
+      const size_t top_n = std::min<size_t>(resolve_probe.used, 8);
+      for (size_t idx = 0; idx < top_n; ++idx) {
+        const auto& b = resolve_probe.buckets[order[idx]];
+        const auto& k = b.key;
+        REXLOG_WARN("PERF: g2_bucket path={} {}x{} fmt={}->{} sx={} sy={} scale={:08X} clamp={} clear={} count={}",
+                    k[0], k[1], k[2], k[3], k[4], k[5], k[6], uint32_t(k[8]), k[9], k[11], b.count);
+      }
+    }
     resolve_probe.Reset(); resolve_probe_frames = 0; resolve_probe_last_ns = now;
     probe_compute_ok = probe_compute_unavailable = probe_compute_descriptor_failed = 0;
     probe_copy_specialized = probe_copy_universal = 0;
@@ -1967,6 +2087,7 @@ bool Renderer::Impl::Initialize() {
   exact_vertex_check = REXCVAR_GET(mercs2_native_exact_vertex_check);
   work_stats_enabled = REXCVAR_GET(mercs2_native_work_stats);
   resolve_probe_enabled = REXCVAR_GET(mercs2_native_resolve_probe);
+  diag_mega1_enabled = REXCVAR_GET(mercs2_native_diag_mega1);
   specialize_copy = REXCVAR_GET(mercs2_native_copy_specialization);
   REXLOG_INFO("[native] resolve probe={}", resolve_probe_enabled);
   REXLOG_INFO("[native] shader stats requested={} device_ready={}",
@@ -2772,6 +2893,10 @@ void Renderer::Impl::Shutdown() {
   if (!device) {
     return;
   }
+#if MERCENARIES2_DRAW_FASTPATHS
+  last_tb.valid = false;
+  last_ib.valid = false;
+#endif
   if (record_thread.joinable()) {
     DrainRecorder();
     record_work.Close();
@@ -5626,6 +5751,21 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   uint32_t stencil[6] = {front.stencilmask,      back.stencilmask, front.stencilwritemask,
                          back.stencilwritemask, front.stencilref, back.stencilref};
   std::memcpy(st.stencil, stencil, sizeof(stencil));
+#if MERCENARIES2_DRAW_FASTPATHS
+  {
+    uint32_t mask = 0;
+    for (const VulkanShader* shader : stage_shaders) {
+      if (!shader) continue;
+      for (const auto& b : shader->GetTextureBindingsAfterTranslation()) {
+        mask |= 1u << b.fetch_constant;
+      }
+      for (const auto& b : shader->GetSamplerBindingsAfterTranslation()) {
+        mask |= 1u << b.fetch_constant;
+      }
+    }
+    st.texture_slot_mask = mask;
+  }
+#endif
   TraceSetup(UINT32_MAX);
   return true;
 }
@@ -5756,6 +5896,22 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     // Its target already holds the composite it would blur (resolved from it just before).
     return;
   }
+  if (diag_mega1_enabled) {
+    if (st.active_ps && st.active_ps->ucode_data_hash() == UINT64_C(0x9AD799B034BB706F)) {
+      diag_frame_had_water = true;
+      reflection_texture = ((*regs).GetTextureFetch(0).base_address << 12) & 0x1FFFFFFF;
+    }
+    if (reflection_color_known && st.targets.color[0] &&
+        st.targets.color[0]->key == reflection_color) {
+      diag_frame_had_refl = true;
+      ++diag_frame_refl_draws;
+    }
+    if (st.targets.color[0] && st.targets.color[0]->key.pitch == 320 &&
+        st.targets.color[0]->key.base_tiles == 408) {
+      diag_frame_had_p320 = true;
+      ++diag_frame_p320_draws;
+    }
+  }
   VulkanShader* vs = st.vs;
   VulkanShader* ps = st.ps;
   const PassTargets& targets = st.targets;
@@ -5802,6 +5958,7 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     return xenos::GpuSwap(v, index_endian);
   };
   uint32_t draw_count = guest_count;
+#if !MERCENARIES2_DRAW_FASTPATHS
   // Diagnostic (HANDOFF section 62): the index data of the traced water draws.
   {
     static uint64_t water_ps_idx = 0;
@@ -5846,6 +6003,7 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
                   r.Get<int32_t>(rex::graphics::XE_GPU_REG_VGT_INDX_OFFSET), fetch_sizes);
     }
   }
+#endif
   bool host_indexed = indexed || convert_fan || convert_loop;
   VkIndexType index_type = index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
   VkDeviceSize index_offset = 0;
@@ -5867,6 +6025,19 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     VertexRangeKey index_key = {};
     if (dma_base && !convert_fan && !convert_loop) {
       uint32_t bytes = guest_count * (index32 ? 4 : 2);
+#if MERCENARIES2_DRAW_FASTPATHS
+      if (last_ib.valid && last_ib.dma_base == dma_base && last_ib.bytes == bytes &&
+          last_ib.index_endian == index_endian && last_ib.reset_enabled == reset_enabled &&
+          last_ib.reset_index == reset_index && last_ib.frame == frame &&
+          last_ib.submission == submission_number &&
+          stream_head - last_ib.stream_pos < kStreamSize / 2) {
+        index_offset = last_ib.index_offset;
+        current().stream_oldest = std::min(current().stream_oldest, last_ib.stream_pos);
+        reused = true;
+        ++ib_fast_hits;
+      } else {
+        ++ib_fast_misses;
+#endif
       VertexHash& known = vertex_hashes[(uint64_t(dma_base) << 32) | bytes];
       RangeHash(known, guest_indices, bytes, dma_base);
       // The conversion also depends on the byte order and the reset index.
@@ -5882,7 +6053,14 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
         index_offset = VkDeviceSize(found % kStreamSize);
         current().stream_oldest = std::min(current().stream_oldest, found);
         reused = true;
+#if MERCENARIES2_DRAW_FASTPATHS
+        last_ib = {true, dma_base, bytes, index_endian, reset_enabled, reset_index,
+                   frame, submission_number, found, index_offset};
+#endif
       }
+#if MERCENARIES2_DRAW_FASTPATHS
+      }
+#endif
     }
     if (!reused) {
       uint8_t* out = Allocate(VkDeviceSize(draw_count) * index_size, 4, index_offset);
@@ -5890,7 +6068,12 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
         return skip(9);
       }
       if (index_key.address) {
-        AddRange(index_key, stream_head - VkDeviceSize(draw_count) * index_size);
+        const uint64_t pos = stream_head - VkDeviceSize(draw_count) * index_size;
+        AddRange(index_key, pos);
+#if MERCENARIES2_DRAW_FASTPATHS
+        last_ib = {true, dma_base, guest_count * (index32 ? 4u : 2u), index_endian, reset_enabled,
+                   reset_index, frame, submission_number, pos, index_offset};
+#endif
       }
       uint32_t host_reset = index_size == 4 ? 0xFFFFFFFFu : 0xFFFFu;
       auto put = [&](uint32_t i, uint32_t v) {
@@ -6147,6 +6330,29 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   // Keyed by the shaders and the fetch constants of the slots they read,
   // valid for a frame: materials repeat across the draws of a frame, and a hit
   // skips every texture and sampler lookup.
+#if MERCENARIES2_DRAW_FASTPATHS
+  const uint32_t written_slots = owner->texture_fetch_since_draw_;
+  if (written_slots) {
+    if (written_slots & last_tb.slot_mask) {
+      last_tb.valid = false;
+    }
+    owner->texture_fetch_since_draw_ = 0;
+  }
+  uint32_t tb_used_mask = 0;
+  VkDescriptorSet tb_sets[2] = {};
+  if (last_tb.valid && last_tb.vs == vs && last_tb.ps == ps && last_tb.layout == layout &&
+      last_tb.frame == frame && last_tb.submission == submission_number &&
+      last_tb.set_generation == set_cache_generation &&
+      last_tb.answers_epoch == textures.answers_epoch() &&
+      last_tb.views_epoch == textures.views_epoch()) {
+    ++tb_fast_hits;
+    tb_used_mask = last_tb.used_mask;
+    tb_sets[0] = last_tb.sets[0];
+    tb_sets[1] = last_tb.sets[1];
+  } else {
+    ++tb_fast_misses;
+    const uint32_t slot_mask = st.texture_slot_mask;
+#else
   uint32_t slot_mask = 0;
   for (const VulkanShader* shader : stage_shaders) {
     if (!shader) continue;
@@ -6157,6 +6363,7 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       slot_mask |= 1u << b.fetch_constant;
     }
   }
+#endif
   uint64_t tb_key = XXH3_64bits_withSeed(&layout, sizeof(layout),
                                          uint64_t(reinterpret_cast<uintptr_t>(vs)) ^
                                              (uint64_t(reinterpret_cast<uintptr_t>(ps)) << 1));
@@ -6308,6 +6515,30 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     // bindings may still need to see the others as written.
     owner->texture_fetch_dirty_ &= ~tb.slots;
   }
+#if MERCENARIES2_DRAW_FASTPATHS
+  tb_used_mask = tb.used_mask;
+  tb_sets[0] = tb.sets[0];
+  tb_sets[1] = tb.sets[1];
+  last_tb.valid = true;
+  last_tb.vs = vs;
+  last_tb.ps = ps;
+  last_tb.layout = layout;
+  last_tb.frame = frame;
+  last_tb.submission = submission_number;
+  last_tb.set_generation = set_cache_generation;
+  last_tb.answers_epoch = textures.answers_epoch();
+  last_tb.views_epoch = textures.views_epoch();
+  last_tb.slot_mask = slot_mask;
+  last_tb.used_mask = tb.used_mask;
+  last_tb.sets[0] = tb.sets[0];
+  last_tb.sets[1] = tb.sets[1];
+  }
+  const uint32_t draw_used_mask = tb_used_mask;
+  const VkDescriptorSet draw_tex_sets[2] = {tb_sets[0], tb_sets[1]};
+#else
+  const uint32_t draw_used_mask = tb.used_mask;
+  const VkDescriptorSet draw_tex_sets[2] = {tb.sets[0], tb.sets[1]};
+#endif
 
   // System constants come from the render state, the texture fetch
   // constants and the vertex index registers.
@@ -6315,11 +6546,11 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
                      system_inputs.setup_generation == setup_generation &&
                      system_inputs.fetch_generation == owner->fetch_generation_ &&
                      system_inputs.index_generation == owner->index_generation_ &&
-                     system_inputs.used_mask == tb.used_mask;
+                     system_inputs.used_mask == draw_used_mask;
   if (!system_same) {
-    UpdateSystemConstants(st.primitive_polygonal, st.viewport, tb.used_mask, 0, vs, ps);
+    UpdateSystemConstants(st.primitive_polygonal, st.viewport, draw_used_mask, 0, vs, ps);
     system_inputs = {setup_generation, owner->fetch_generation_, owner->index_generation_,
-                     tb.used_mask};
+                     draw_used_mask};
     system_same = last_system.submission == submission_number &&
                   !std::memcmp(&last_system_constants, &system_constants,
                                sizeof(system_constants));
@@ -6366,15 +6597,15 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     std::memcpy(bound_offsets, d.offsets, sizeof(d.offsets));
     bound_offsets_valid = true;
   }
-  if (tb.sets[0] && tb.sets[0] != bound_texture_sets[0]) {
+  if (draw_tex_sets[0] && draw_tex_sets[0] != bound_texture_sets[0]) {
     d.flags |= kDrawTexturesVertex;
-    d.texture_sets[0] = tb.sets[0];
-    bound_texture_sets[0] = tb.sets[0];
+    d.texture_sets[0] = draw_tex_sets[0];
+    bound_texture_sets[0] = draw_tex_sets[0];
   }
-  if (tb.sets[1] && tb.sets[1] != bound_texture_sets[1]) {
+  if (draw_tex_sets[1] && draw_tex_sets[1] != bound_texture_sets[1]) {
     d.flags |= kDrawTexturesPixel;
-    d.texture_sets[1] = tb.sets[1];
-    bound_texture_sets[1] = tb.sets[1];
+    d.texture_sets[1] = draw_tex_sets[1];
+    bound_texture_sets[1] = draw_tex_sets[1];
   }
 
   // Dynamic state.
@@ -6560,7 +6791,7 @@ void Renderer::Impl::Resolve() {
     source_key.base_tiles = color_info.color_base;
     source_key.format = uint32_t(xenos::GetStorageColorFormat(color_info.color_format));
   }
-  if (reflection_half_rate && !is_depth && reflection_texture &&
+  if ((reflection_half_rate || diag_mega1_enabled) && !is_depth && reflection_texture &&
       (r[rex::graphics::XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF) == reflection_texture) {
     if (ReflectionSkipFrame()) {
       ++work_reflection_skipped;
@@ -7319,6 +7550,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
   ProfileReport();
   ReportWorkStats();
   ReportResolveProbe();
+  ReportMega1Diag();
   textures.BeginFrame(frame, completed_frame);
   FreeRetiredSetPools();
   for (auto it = retired_render_targets.begin(); it != retired_render_targets.end();) {

@@ -93,3 +93,6 @@ subprocess.run([sys.executable, str(root / 'tools/codegen_no_volatile.py')], che
 
 # 2026-10-16 optimisation round (Prototype 2 ports): guest D3D flip hook (sub_825A0130) and dcbt -> prefetch.
 subprocess.run([sys.executable, str(root / 'tools/prepare_switch_codegen_opt.py')], check=True)
+
+# 2026-12-06 Mega-Batch 2 reversible lowering (C2 ARM VMX + leaf locals, C4 direct calls).
+subprocess.run([sys.executable, str(root / 'tools/prepare_switch_codegen_mega2.py')], check=True)

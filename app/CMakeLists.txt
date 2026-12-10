@@ -33,14 +33,21 @@ else()
         src/native/native_textures.cpp src/native/native_geometry_shaders.cpp
         src/native/native_tessellation.cpp)
 endif()
-# Native hot-function pilot; original weak guest aliases remain intact in OFF builds.
-target_sources(mercenaries2 PRIVATE src/native_table_lookup.cpp)
+# Native hot-function pilots; original weak guest aliases remain intact in OFF builds.
+target_sources(mercenaries2 PRIVATE src/native_table_lookup.cpp src/native_guest_kernels.cpp)
 option(MERCENARIES2_NATIVE_TABLE_LOOKUP "Native integer table probes with startup differential verification" OFF)
+option(MERCENARIES2_NATIVE_GUEST_KERNELS "Native ARM64 guest leaf kernels with startup differential verification" OFF)
+option(MERCENARIES2_BARRIER_YIELD "Yield/sleep backoff inside sub_82894648 barrier polling loop" OFF)
 option(MERCENARIES2_LOOKUP_FRAME_CSV "Ring-only frame capture, without changing the profiled renderer" OFF)
 set_property(SOURCE src/native_table_lookup.cpp APPEND PROPERTY COMPILE_DEFINITIONS
     MERCENARIES2_NATIVE_TABLE_LOOKUP=$<BOOL:${MERCENARIES2_NATIVE_TABLE_LOOKUP}>)
+set_property(SOURCE src/native_guest_kernels.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    MERCENARIES2_NATIVE_GUEST_KERNELS=$<BOOL:${MERCENARIES2_NATIVE_GUEST_KERNELS}>
+    MERCENARIES2_BARRIER_YIELD=$<BOOL:${MERCENARIES2_BARRIER_YIELD}>)
 set_property(SOURCE src/native/mercs2_native_system.cpp APPEND PROPERTY COMPILE_DEFINITIONS
     MERCENARIES2_NATIVE_TABLE_LOOKUP=$<BOOL:${MERCENARIES2_NATIVE_TABLE_LOOKUP}>
+    MERCENARIES2_NATIVE_GUEST_KERNELS=$<BOOL:${MERCENARIES2_NATIVE_GUEST_KERNELS}>
+    MERCENARIES2_BARRIER_YIELD=$<BOOL:${MERCENARIES2_BARRIER_YIELD}>
     MERCENARIES2_LOOKUP_FRAME_CSV=$<BOOL:${MERCENARIES2_LOOKUP_FRAME_CSV}>)
 
 target_include_directories(mercenaries2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -82,10 +89,24 @@ if(REXGLUE_PLATFORM_SWITCH)
     option(MERCENARIES2_READY_TEXTURES "Prepare demanded textures before drawing instead of returning an empty stream answer" OFF)
     option(MERCENARIES2_MATERIAL_RETENTION "Retain idle materials within a 128 MiB payload target" OFF)
     option(MERCENARIES2_RING_WRITEBACK "Publish consumed ring positions at packet boundaries" OFF)
-    foreach(opt DESCRIPTOR_BATCH LEAN_DRAW_TIMERS FRAME_CSV INDEX_UPLOAD_SPECIALIZATION DYNAMIC_UPLOAD_STAMPS TARGETED_MEMO DEPTH_ATTACHMENT_ONLY ALPHA_COMPARE_SPECIALIZATION SLOT_SOURCE_EPOCH IMAGE_REUSE READY_TEXTURES MATERIAL_RETENTION RING_WRITEBACK)
+    option(MERCENARIES2_RING_FASTPATHS "Block-compare constant registers in WriteRegisters and count WPTR writes" OFF)
+    option(MERCENARIES2_DRAW_FASTPATHS "Fast paths for last texture binding, last DMA IB, and lean Draw/RegisterWritten" OFF)
+    option(MERCENARIES2_ARM_VMX "Use direct ARM64 NEON lowerings for byte swaps, vperm, and unaligned VMX stores" OFF)
+    option(MERCENARIES2_LEAF_LOCALS "Cache PPCContext registers in local variables on pure leaf functions" OFF)
+    option(MERCENARIES2_DIRECT_CALLS "Direct __imp__ calls for unhooked recompiled functions" OFF)
+    option(MERCENARIES2_RECOMP_O2 "Compile generated PPC units with -O2 and sort text sections" OFF)
+    foreach(opt DESCRIPTOR_BATCH LEAN_DRAW_TIMERS FRAME_CSV INDEX_UPLOAD_SPECIALIZATION DYNAMIC_UPLOAD_STAMPS TARGETED_MEMO DEPTH_ATTACHMENT_ONLY ALPHA_COMPARE_SPECIALIZATION SLOT_SOURCE_EPOCH IMAGE_REUSE READY_TEXTURES MATERIAL_RETENTION RING_WRITEBACK RING_FASTPATHS DRAW_FASTPATHS ARM_VMX)
         target_compile_definitions(mercenaries2 PRIVATE
             MERCENARIES2_${opt}=$<BOOL:${MERCENARIES2_${opt}}>)
     endforeach()
+    foreach(opt ARM_VMX LEAF_LOCALS DIRECT_CALLS)
+        target_compile_definitions(mercenaries2_recomp PRIVATE
+            MERCENARIES2_${opt}=$<BOOL:${MERCENARIES2_${opt}}>)
+    endforeach()
+    if(MERCENARIES2_RECOMP_O2)
+        target_compile_options(mercenaries2_recomp PRIVATE -O2)
+        target_link_options(mercenaries2 PRIVATE -Wl,--sort-section=name)
+    endif()
     if(MERCENARIES2_GPU_DRAW_TIMING)
         target_compile_definitions(mercenaries2 PRIVATE MERCENARIES2_GPU_DRAW_TIMING)
     endif()
@@ -147,11 +168,16 @@ if(REXGLUE_PLATFORM_SWITCH)
         set_source_files_properties(src/switch_pgo.cpp PROPERTIES
             COMPILE_OPTIONS "-fno-profile-generate;-fno-profile-arcs;-fno-test-coverage")
     elseif(MERCENARIES2_PGO STREQUAL "USE")
-        # New TU has no original training data; keep all existing profiles strict.
-        set_property(SOURCE src/native_table_lookup.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
-        # This TU changed CFG: its old profile must not be applied. Other 162
-        # profiles retain strict validation. Never suppress mismatch warnings.
+        # Legacy derivative cohorts (e.g. p10) skip newly added/modified TUs when PGO_SKIP_TEXTURES is set;
+        # new full cohorts (mega2-20261206) profile 100% of all TUs including native kernels/renderer/textures.
         if(MERCENARIES2_PGO_SKIP_TEXTURES)
+            # Older cohorts predate these helpers. Keep using their profiles
+            # when a newer cohort contains them, even if textures changed.
+            foreach(helper native_table_lookup native_guest_kernels)
+                if(NOT EXISTS "${MERCENARIES2_PGO_DATA}/CMakeFiles#mercenaries2.dir#src#${helper}.cpp.gcda")
+                    set_property(SOURCE src/${helper}.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
+                endif()
+            endforeach()
             set_property(SOURCE src/native/native_textures.cpp APPEND PROPERTY
                 COMPILE_OPTIONS -fno-profile-use)
         endif()
@@ -169,5 +195,5 @@ if(REXGLUE_PLATFORM_SWITCH)
         target_link_options(mercenaries2 PRIVATE "-fprofile-use=${MERCENARIES2_PGO_DATA}"
             -fprofile-partial-training)
     endif()
-    rexglue_switch_add_nro(mercenaries2 NAME "Mercenaries 2: World in Flames" AUTHOR "penettrator" VERSION "0.2.0" ICON "${CMAKE_CURRENT_SOURCE_DIR}/../extras/icon.jpg")
+    rexglue_switch_add_nro(mercenaries2 NAME "Mercenaries 2: World in Flames" AUTHOR "penettrator" VERSION "0.3.0" ICON "${CMAKE_CURRENT_SOURCE_DIR}/../extras/icon.jpg")
 endif()

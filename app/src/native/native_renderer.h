@@ -164,6 +164,9 @@ class Renderer {
         ++fetch_generation_;
         uint32_t slot_bit = 1u << ((index - 0x4800) / 6);
         texture_fetch_dirty_ |= slot_bit;
+#if MERCENARIES2_DRAW_FASTPATHS
+        texture_fetch_since_draw_ |= slot_bit;
+#endif
         vertex_fetch_dirty_ |= slot_bit;
       } else if (index < 0x4928) {
         ++bool_loop_generation_;
@@ -187,7 +190,9 @@ class Renderer {
       return;
     }
     ++state_generation_;
+#if !MERCENARIES2_DRAW_FASTPATHS
     ++state_change_counts_[index];
+#endif
     // The render state is the context block; its hash is kept up to date one
     // register at a time (each register contributes Mix(index, value), and
     // an XOR swaps the old contribution for the new one).
@@ -204,6 +209,9 @@ class Renderer {
     if (fetch_slots) {
       ++fetch_generation_;
       texture_fetch_dirty_ |= fetch_slots;
+#if MERCENARIES2_DRAW_FASTPATHS
+      texture_fetch_since_draw_ |= fetch_slots;
+#endif
       vertex_fetch_dirty_ |= fetch_slots;
     }
     if (bool_loop) ++bool_loop_generation_;
@@ -230,11 +238,16 @@ class Renderer {
   uint64_t state_generation_ = 1;
   // Hash of the render state registers (all zero at the start: hash 0).
   uint64_t state_hash_ = 0;
+#if !MERCENARIES2_DRAW_FASTPATHS
   // Which registers changed the render state, for the report.
   uint32_t state_change_counts_[0x4000] = {};
+#endif
   // Fetch constant slots (6 registers each) written since the renderer last
   // looked at them, for textures and for vertex buffers.
   uint32_t texture_fetch_dirty_ = ~0u;
+#if MERCENARIES2_DRAW_FASTPATHS
+  uint32_t texture_fetch_since_draw_ = ~0u;
+#endif
   uint32_t vertex_fetch_dirty_ = ~0u;
   uint64_t index_generation_ = 1;
   uint64_t vs_float_generation_ = 1;

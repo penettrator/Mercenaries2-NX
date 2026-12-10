@@ -1,0 +1,202 @@
+diff --git a/sdk/include/rex/audio/xma/context.h b/sdk/include/rex/audio/xma/context.h
+index 9d00a7f..729a845 100644
+--- a/sdk/include/rex/audio/xma/context.h
++++ b/sdk/include/rex/audio/xma/context.h
+@@ -31,6 +31,7 @@
+ // https://github.com/hrydgard/minidx9/blob/master/Include/xma2defs.h
+ 
+ // Forward declarations
++struct AVBufferRef;
+ struct AVCodec;
+ struct AVCodecParserContext;
+ struct AVCodecContext;
+@@ -272,6 +273,8 @@ class XmaContext {
+   int PrepareDecoder(int sample_rate, bool is_two_channel);
+   void PreparePacket(uint32_t frame_size, uint32_t frame_padding);
+   bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame* av_frame);
++  static int GetBuffer2Callback(AVCodecContext* av_context, AVFrame* frame, int flags);
++  int GetBuffer2(AVCodecContext* av_context, AVFrame* frame, int flags);
+ 
+   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
+                           uint8_t* context_ptr);
+@@ -298,6 +301,10 @@ class XmaContext {
+   AVCodec* av_codec_ = nullptr;
+   AVCodecContext* av_context_ = nullptr;
+   AVFrame* av_frame_ = nullptr;
++  AVBufferRef* reusable_frame_buf_[2] = {nullptr, nullptr};
++  size_t reusable_frame_buf_size_[2] = {0, 0};
++  uint64_t reusable_frame_hits_ = 0;
++  uint64_t reusable_frame_fallbacks_ = 0;
+ 
+   // Packet data buffer (two packets worth for split frame handling)
+   std::array<uint8_t, kBytesPerPacketData * 2> input_buffer_;
+diff --git a/sdk/src/audio/xma_context.cpp b/sdk/src/audio/xma_context.cpp
+index 94f1d8d..29c06ea 100644
+--- a/sdk/src/audio/xma_context.cpp
++++ b/sdk/src/audio/xma_context.cpp
+@@ -44,7 +44,9 @@ extern "C" {
+ #pragma warning(disable : 4101 4244 5033)
+ #endif
+ #include "libavcodec/avcodec.h"
++#include "libavutil/buffer.h"
+ #include "libavutil/error.h"
++#include "libavutil/samplefmt.h"
+ #if REX_COMPILER_MSVC
+ #pragma warning(pop)
+ #endif
+@@ -64,6 +66,8 @@ REXCVAR_DEFINE_INT32(audio_dump_xma_mb, 32, "Audio",
+                      "Diagnostic: maximum MB of accumulated XMA audio not yet written");
+ REXCVAR_DEFINE_INT32(audio_dump_xma_min_s, 2, "Audio",
+                      "Diagnostic: minimum seconds of an XMA sound that are saved when it ends");
++REXCVAR_DEFINE_BOOL(xma_reuse_frame_buffer, false, "Audio",
++                    "Reuse per-context AVFrame sample buffer across XMA decodes");
+ 
+ namespace {
+ 
+@@ -289,11 +293,20 @@ XmaContext::XmaContext()
+ 
+ XmaContext::~XmaContext() {
+   if (av_context_) {
++    if (av_frame_) {
++      av_frame_unref(av_frame_);
++    }
+     avcodec_free_context(&av_context_);
+   }
+   if (av_frame_) {
+     av_frame_free(&av_frame_);
+   }
++  for (int i = 0; i < 2; ++i) {
++    if (reusable_frame_buf_[i]) {
++      av_buffer_unref(&reusable_frame_buf_[i]);
++      reusable_frame_buf_size_[i] = 0;
++    }
++  }
+ }
+ 
+ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+@@ -318,6 +331,10 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
+     REXAPU_ERROR("XmaContext {}: Couldn't allocate context", id);
+     return 1;
+   }
++  if (REXCVAR_GET(xma_reuse_frame_buffer)) {
++    av_context_->opaque = this;
++    av_context_->get_buffer2 = &XmaContext::GetBuffer2Callback;
++  }
+ 
+   // Initialize these to 0. They'll actually be set later.
+   av_context_->channels = 0;
+@@ -861,8 +878,19 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
+       av_context_->channels != static_cast<int>(channels)) {
+     REXAPU_NOISY_DEBUG("XmaContext {}: Codec reinit: rate {} -> {}, channels {} -> {}", id(),
+                        av_context_->sample_rate, sample_rate, av_context_->channels, channels);
++    if (av_frame_) {
++      av_frame_unref(av_frame_);
++    }
+     avcodec_free_context(&av_context_);
+     av_context_ = avcodec_alloc_context3(av_codec_);
++    if (!av_context_) {
++      REXAPU_ERROR("XmaContext {}: Failed to reallocate FFmpeg context", id());
++      return -1;
++    }
++    if (REXCVAR_GET(xma_reuse_frame_buffer)) {
++      av_context_->opaque = this;
++      av_context_->get_buffer2 = &XmaContext::GetBuffer2Callback;
++    }
+ 
+     av_context_->sample_rate = sample_rate;
+     av_context_->channels = channels;
+@@ -887,6 +915,94 @@ void XmaContext::PreparePacket(uint32_t frame_size, uint32_t frame_padding) {
+   xma_frame_[0] = ((frame_padding & 7) << 5) | ((padding_end & 7) << 2);
+ }
+ 
++int XmaContext::GetBuffer2Callback(AVCodecContext* av_context, AVFrame* frame, int flags) {
++  auto* self =
++      av_context ? reinterpret_cast<XmaContext*>(av_context->opaque) : nullptr;
++  if (!self) {
++    return avcodec_default_get_buffer2(av_context, frame, flags);
++  }
++  return self->GetBuffer2(av_context, frame, flags);
++}
++
++namespace {
++std::atomic<uint64_t> g_xma_reuse_hits{0};
++std::atomic<uint64_t> g_xma_reuse_fallbacks{0};
++}  // namespace
++
++int XmaContext::GetBuffer2(AVCodecContext* s, AVFrame* frame, int flags) {
++  if (!s || !s->codec || !(s->codec->capabilities & AV_CODEC_CAP_DR1) ||
++      s->codec_type != AVMEDIA_TYPE_AUDIO || !frame || frame->nb_samples <= 0) {
++    ++reusable_frame_fallbacks_;
++    g_xma_reuse_fallbacks.fetch_add(1, std::memory_order_relaxed);
++    return avcodec_default_get_buffer2(s, frame, flags);
++  }
++  const int nb_channels = frame->channels > 0 ? frame->channels : s->channels;
++  if (nb_channels <= 0 || nb_channels > 2) {
++    ++reusable_frame_fallbacks_;
++    g_xma_reuse_fallbacks.fetch_add(1, std::memory_order_relaxed);
++    return avcodec_default_get_buffer2(s, frame, flags);
++  }
++  const AVSampleFormat fmt = static_cast<AVSampleFormat>(frame->format);
++  int linesize = 0;
++  const int needed =
++      av_samples_get_buffer_size(&linesize, nb_channels, frame->nb_samples, fmt, 0);
++  if (needed <= 0) {
++    ++reusable_frame_fallbacks_;
++    g_xma_reuse_fallbacks.fetch_add(1, std::memory_order_relaxed);
++    return avcodec_default_get_buffer2(s, frame, flags);
++  }
++  const size_t required = static_cast<size_t>(needed);
++  int slot = -1;
++  for (int i = 0; i < 2; ++i) {
++    if (reusable_frame_buf_[i] && av_buffer_is_writable(reusable_frame_buf_[i]) &&
++        reusable_frame_buf_size_[i] >= required) {
++      slot = i;
++      break;
++    }
++  }
++  if (slot < 0) {
++    int empty_or_writable = -1;
++    for (int i = 0; i < 2; ++i) {
++      if (!reusable_frame_buf_[i]) {
++        empty_or_writable = i;
++        break;
++      }
++      if (empty_or_writable < 0 && av_buffer_is_writable(reusable_frame_buf_[i])) {
++        empty_or_writable = i;
++      }
++    }
++    if (empty_or_writable < 0) {
++      ++reusable_frame_fallbacks_;
++      g_xma_reuse_fallbacks.fetch_add(1, std::memory_order_relaxed);
++      return avcodec_default_get_buffer2(s, frame, flags);
++    }
++    AVBufferRef* next_buf = av_buffer_alloc(required);
++    if (!next_buf) {
++      return AVERROR(ENOMEM);
++    }
++    av_buffer_unref(&reusable_frame_buf_[empty_or_writable]);
++    reusable_frame_buf_[empty_or_writable] = next_buf;
++    reusable_frame_buf_size_[empty_or_writable] = required;
++    slot = empty_or_writable;
++  }
++  AVBufferRef* ref = av_buffer_ref(reusable_frame_buf_[slot]);
++  if (!ref) {
++    return AVERROR(ENOMEM);
++  }
++  if (av_samples_fill_arrays(frame->data, frame->linesize, ref->data, nb_channels,
++                             frame->nb_samples, fmt, 0) < 0) {
++    av_buffer_unref(&ref);
++    ++reusable_frame_fallbacks_;
++    g_xma_reuse_fallbacks.fetch_add(1, std::memory_order_relaxed);
++    return avcodec_default_get_buffer2(s, frame, flags);
++  }
++  frame->buf[0] = ref;
++  frame->extended_data = frame->data;
++  ++reusable_frame_hits_;
++  g_xma_reuse_hits.fetch_add(1, std::memory_order_relaxed);
++  return 0;
++}
++
+ bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet,
+                               AVFrame* av_frame) {
+   auto ret = avcodec_send_packet(av_context, av_packet);

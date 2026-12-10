@@ -1,0 +1,25 @@
+diff --git a/sdk/include/rex/ppc/intrinsics.h b/sdk/include/rex/ppc/intrinsics.h
+index 3c2fe09..0f4dc3c 100644
+--- a/sdk/include/rex/ppc/intrinsics.h
++++ b/sdk/include/rex/ppc/intrinsics.h
+@@ -157,10 +157,20 @@ inline simde__m128 simde_mm_cvtepu32_ps_(simde__m128i src1) {
+ 
+ // Permute bytes from two vectors based on control vector
+ inline simde__m128i simde_mm_perm_epi8_(simde__m128i a, simde__m128i b, simde__m128i c) {
++#if defined(__aarch64__) && defined(MERCENARIES2_ARM_VMX) && MERCENARIES2_ARM_VMX
++  const auto ap = simde__m128i_to_private(a);
++  const auto bp = simde__m128i_to_private(b);
++  const auto cp = simde__m128i_to_private(c);
++  const uint8x16x2_t table{{ap.neon_u8, bp.neon_u8}};
++  simde__m128i_private result{};
++  result.neon_u8 = vqtbl2q_u8(table, veorq_u8(vandq_u8(cp.neon_u8, vdupq_n_u8(31)), vdupq_n_u8(15)));
++  return simde__m128i_from_private(result);
++#else
+   simde__m128i d = simde_mm_set1_epi8(0xF);
+   simde__m128i e = simde_mm_sub_epi8(d, simde_mm_and_si128(c, d));
+   return simde_mm_blendv_epi8(simde_mm_shuffle_epi8(a, e), simde_mm_shuffle_epi8(b, e),
+                               simde_mm_slli_epi32(c, 3));
++#endif
+ }
+ 
+ // Unsigned 8-bit compare greater than

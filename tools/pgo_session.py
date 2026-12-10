@@ -50,17 +50,32 @@ def validate_data(manifest, data):
 def audit_data(manifest, data, executable='/opt/devkitpro/devkitA64/bin/aarch64-none-elf-gcov-dump'):
     """Use the matching GCC reader, including record/truncation diagnostics."""
     log = data / 'gcov-audit.log'
+    skip_suffixes = []
+    if manifest.get('skip_renderer_profile'):
+        skip_suffixes.append('#native_renderer.cpp.gcda')
+    if manifest.get('skip_texture_profile'):
+        skip_suffixes.append('#native_textures.cpp.gcda')
+    if manifest.get('skip_native_system_profile'):
+        skip_suffixes.append('#mercs2_native_system.cpp.gcda')
+    skip_suffixes = tuple(skip_suffixes)
+    audited = 0
+    skipped = 0
     functions = 0
     with log.open('w') as output:
         for name in manifest['expected_gcda']:
+            if skip_suffixes and name.endswith(skip_suffixes):
+                output.write(f'[skipped by manifest] {name}\n')
+                skipped += 1
+                continue
             run = subprocess.run([executable, str(data / name)], capture_output=True, text=True)
             output.write(run.stdout + run.stderr)
             text = run.stdout + run.stderr
             if (run.returncode or 'FUNCTION' not in text or 'COUNTERS arcs' not in text or
-                    re.search(r'warning:|error:|unexpected|record size mismatch|corrupt', text, re.I)):
+                    re.search(r'warning:|error:|unexpected|record size mismatch|corrupt|is invalid|incorrectly nested|\bUNKNOWN\b', text, re.I)):
                 raise RuntimeError(f'GCC profile record audit failed: {name}; see {log}')
+            audited += 1
             functions += text.count(':FUNCTION ')
-    print(f'GCC profile records PASS: {len(manifest["expected_gcda"])} files, {functions} function records')
+    print(f'GCC profile records PASS: {audited} audited, {skipped} explicitly skipped, {functions} function records')
 
 
 def main():
@@ -73,6 +88,8 @@ def main():
     parser.add_argument('--skip-renderer-profile', type=int, choices=[0,1], default=0)
     parser.add_argument('--skip-native-system-profile', type=int, choices=[0,1], default=0)
     parser.add_argument('--retention-ring-features', choices=['00','01','10','11'], default='00')
+    parser.add_argument('--mega1-features', default='000')
+    parser.add_argument('--mega2-features', default='00000')
     parser.add_argument('--stage', choices=['GEN', 'USE'])
     parser.add_argument('--image')
     parser.add_argument('--build')
@@ -95,12 +112,17 @@ def main():
     if args.action == 'prepare':
         if not re.fullmatch(r'[01]{8}', args.features or ''):
             raise RuntimeError('Expected all eight explicit feature bits')
+        if not re.fullmatch(r'[01]{3}', args.mega1_features or ''):
+            raise RuntimeError('Expected three mega1 feature bits')
+        if not re.fullmatch(r'[01]{5}', args.mega2_features or ''):
+            raise RuntimeError('Expected five mega2 feature bits')
         identity = {'session': args.session, 'image': args.image, 'build': args.build,
-                    'features': args.features, 'source_epoch': args.source_epoch, 'texture_features': args.texture_features, 'skip_texture_profile': args.skip_texture_profile, 'skip_native_system_profile': args.skip_native_system_profile, 'skip_renderer_profile': args.skip_renderer_profile, 'native_table_lookup': args.native_table_lookup, 'lookup_frame_csv': args.lookup_frame_csv, 'retention_ring_features': args.retention_ring_features, 'data_session': args.data_session or args.session, 'sources': sources()}
+                    'features': args.features, 'source_epoch': args.source_epoch, 'texture_features': args.texture_features, 'skip_texture_profile': args.skip_texture_profile, 'skip_native_system_profile': args.skip_native_system_profile, 'skip_renderer_profile': args.skip_renderer_profile, 'native_table_lookup': args.native_table_lookup, 'lookup_frame_csv': args.lookup_frame_csv, 'retention_ring_features': args.retention_ring_features, 'mega1_features': args.mega1_features, 'mega2_features': args.mega2_features, 'data_session': args.data_session or args.session, 'sources': sources()}
         if path.exists():
             manifest = json.loads(path.read_text())
             for key, value in identity.items():
-                if manifest.get(key, 0 if key in ('source_epoch', 'skip_texture_profile', 'skip_native_system_profile', 'skip_renderer_profile', 'native_table_lookup', 'lookup_frame_csv') else '00' if key in ('texture_features', 'retention_ring_features') else manifest['session'] if key == 'data_session' else None) != value:
+                default_val = 0 if key in ('source_epoch', 'skip_texture_profile', 'skip_native_system_profile', 'skip_renderer_profile', 'native_table_lookup', 'lookup_frame_csv') else '00' if key in ('texture_features', 'retention_ring_features') else '000' if key == 'mega1_features' else '00000' if key == 'mega2_features' else manifest['session'] if key == 'data_session' else None
+                if manifest.get(key, default_val) != value:
                     raise RuntimeError(f'PGO identity changed: {key}; keep old data, use a new session')
         elif args.stage == 'GEN':
             folder.mkdir(parents=True, exist_ok=True)

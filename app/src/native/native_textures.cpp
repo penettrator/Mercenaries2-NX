@@ -10,6 +10,7 @@
 #include "native_upload_fastpaths.h"
 #include "native_vk_extra.h"
 #include "native_hash.h"
+#include "texture_check_frame.h"
 #include "native_image_reuse.h"
 #include "native_retention_policy.h"
 #include "native_staging_reuse.h"
@@ -532,6 +533,9 @@ REXCVAR_DEFINE_BOOL(mercs2_native_texture_pool, false, "Mercs2",
 REXCVAR_DEFINE_BOOL(mercs2_native_texture_demand_wait, false, "Mercs2",
                     "Wait for a referenced texture's existing stream instead of drawing it empty")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(mercs2_native_texture_catchup, false, "Mercs2",
+                    "Check material data on first use after a missed hash interval")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(mercs2_native_null_texture_probe, false, "Mercs2",
                     "Diagnostic only: mark pending 2D stream lookups magenta, alpha unchanged; restart required")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -708,6 +712,8 @@ struct TextureCache::Impl {
   std::condition_variable stream_cv;
   std::condition_variable stream_done_cv;
   bool demand_wait = false;
+  bool texture_catchup = false;
+  uint64_t catchup_lookups = 0, catchup_changed = 0;
   uint64_t demand_waits = 0, demand_wait_ns = 0, demand_wait_max_ns = 0;
 
   bool WaitForStream(StreamJob& job) {
@@ -1110,6 +1116,7 @@ bool TextureCache::Initialize(const VulkanDevice* device, rex::memory::Memory* m
   im.memory = memory;
   im.texture_pool = REXCVAR_GET(mercs2_native_texture_pool);
   im.demand_wait = REXCVAR_GET(mercs2_native_texture_demand_wait);
+  im.texture_catchup = REXCVAR_GET(mercs2_native_texture_catchup);
   if (im.demand_wait) REXLOG_WARN("CORRECT: demand texture readiness enabled; no pending-stream placeholders");
   im.staging_pool_budget = uint64_t(std::min(REXCVAR_GET(mercs2_native_staging_pool_mb), 16u)) << 20;
   im.staging_pool_stopping = false;
@@ -1429,6 +1436,9 @@ void TextureCache::BeginFrame(uint64_t frame, uint64_t completed_frame) {
     REXLOG_WARN("CORRECT: demand texture waits={} total_ns={} max_ns={} pending={} streamed={}",
                 im.demand_waits, im.demand_wait_ns, im.demand_wait_max_ns,
                 stats_.pending, stats_.streamed);
+  }
+  if (im.texture_catchup && frame % 300 == 0) {
+    REXLOG_WARN("CORRECT: texture catchup lookups={} changed={}", im.catchup_lookups, im.catchup_changed);
   }
   if (im.staging_pool_budget && frame % 300 == 0) {
     std::lock_guard<std::mutex> lock(im.staging_pool_mutex);
@@ -1988,14 +1998,23 @@ VkImageView TextureCache::GetViewUncached(const xenos::xe_gpu_texture_fetch_t& f
     texture_hash = checked.texture_hash;
   } else {
     uint64_t content = key_hash;
+    const uint64_t mip_stagger = key_hash >> 8;
+    const uint64_t base_frame = im.texture_catchup
+        ? TextureCheckFrame(im.frame, checked.frame, key_hash) : im.frame;
+    const uint64_t mip_frame = im.texture_catchup
+        ? TextureCheckFrame(im.frame, checked.frame, mip_stagger) : im.frame;
     if (base_size) {
-      content ^= checked.base.Check(base_data, base_size, im.frame, key_hash, stats_.hash_bytes);
+      content ^= checked.base.Check(base_data, base_size, base_frame, key_hash, stats_.hash_bytes);
     }
     if (mip_size) {
-      content ^= checked.mips.Check(mip_data, mip_size, im.frame, key_hash >> 8,
+      content ^= checked.mips.Check(mip_data, mip_size, mip_frame, mip_stagger,
                                     stats_.hash_bytes) * 0x9E3779B97F4A7C15ull;
     }
     texture_hash = content;
+    if ((base_size && base_frame != im.frame) || (mip_size && mip_frame != im.frame)) {
+      ++im.catchup_lookups;
+      if (content != checked.texture_hash) ++im.catchup_changed;
+    }
     checked.frame = im.frame;
     checked.texture_hash = texture_hash;
   }

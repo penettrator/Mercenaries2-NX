@@ -22,6 +22,11 @@
 #include "mercs2_native_system.h"
 #include "../guest_pacing_stats.h"
 #include "native_renderer.h"
+#if MERCENARIES2_RING_FASTPATHS
+#include "native_ring_fastpaths.h"
+#endif
+
+extern "C" void mercs2_GetBarrierStats(uint64_t* calls, uint64_t* yields, uint64_t* sleeps);
 
 #include <algorithm>
 #include <atomic>
@@ -57,6 +62,7 @@
 #include <rex/ui/windowed_app_context.h>
 
 extern "C" void mercs2_InitNativeLookups();
+extern "C" void mercs2_InitNativeGuestKernels();
 
 REXCVAR_DEFINE_BOOL(mercs2_game_timing_diagnostics, false, "Mercs2",
                     "Read-only 5s clock/engine timescale diagnostics for interior slowdown")
@@ -373,6 +379,9 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   void WriteMmio(uint32_t address, uint32_t value) {
     const uint32_t index = (address & 0xFFFF) / 4;
     if (index == kRegCpRbWptr) {
+#if MERCENARIES2_RING_FASTPATHS
+      wptr_writes_.fetch_add(1, std::memory_order_relaxed);
+#endif
       write_pointer_.store(value, std::memory_order_release);
       // Taking the lock for an instant keeps the wakeup from being lost when
       // the ring thread is between checking and going to sleep.
@@ -403,6 +412,17 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   // call and switch: a changed one only bumps a counter in the renderer.
   void WriteRegisters(uint32_t index, uint32_t count, Reader& data) {
     if (index >= 0x4000 && index + count <= 0x4928) {
+#if MERCENARIES2_RING_FASTPATHS
+      if (count >= 4 && (!data.mask || data.pos + count <= data.mask + 1)) {
+        const auto res = mercs2::native_fast::WriteConstantRegistersContiguous(
+            registers_, index, count, data.base + size_t(data.pos) * 4);
+        data.Advance(count);
+        ring_const_words_ += res.total_words;
+        ring_const_skipped_words_ += res.skipped_words;
+        renderer_.ConstantsWritten(res.vs_float, res.ps_float, res.fetch_slots, res.bool_loop);
+        return;
+      }
+#endif
       bool vs_float = false, ps_float = false, bool_loop = false;
       uint32_t fetch_slots = 0;
       for (uint32_t i = 0; i < count; ++i) {
@@ -633,6 +653,18 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   }
 
   void Report() {
+#if MERCENARIES2_RING_FASTPATHS
+    REXLOG_WARN("PERF: ring_fast words={} skipped={} wptr_writes={}",
+                ring_const_words_, ring_const_skipped_words_,
+                wptr_writes_.load(std::memory_order_relaxed));
+#endif
+#if MERCENARIES2_BARRIER_YIELD
+    {
+      uint64_t b_calls = 0, b_yields = 0, b_sleeps = 0;
+      mercs2_GetBarrierStats(&b_calls, &b_yields, &b_sleeps);
+      REXLOG_WARN("PERF: barrier_yield calls={} yields={} sleeps={}", b_calls, b_yields, b_sleeps);
+    }
+#endif
 #if MERCENARIES2_RING_WRITEBACK
     REXLOG_WARN("PERF: ring early_writebacks={} threshold_words=64", rptr_early_writes_);
 #endif
@@ -724,6 +756,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
           s.prewarm_shaders - reported_render_.prewarm_shaders,
           s.prewarm_pipelines - reported_render_.prewarm_pipelines);
       reported_wait_ns_ = wait_ns_;
+#if !MERCENARIES2_DRAW_FASTPATHS
       {
         // The registers that most often changed the render state.
         std::vector<std::pair<uint32_t, uint32_t>> top;
@@ -740,6 +773,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         }
         REXLOG_INFO("[native] state changes by register (10 s):{}", list);
       }
+#endif
       std::string reasons;
       for (uint32_t i = 0; i < 16; ++i) {
         uint64_t n = s.skipped_by_reason[i] - reported_render_.skipped_by_reason[i];
@@ -1682,6 +1716,11 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   std::atomic<uint32_t> write_pointer_{0};
   std::atomic<uint32_t> read_pointer_writeback_{0};
   uint64_t rptr_early_writes_ = 0;
+#if MERCENARIES2_RING_FASTPATHS
+  std::atomic<uint64_t> wptr_writes_{0};
+  uint64_t ring_const_words_ = 0;
+  uint64_t ring_const_skipped_words_ = 0;
+#endif
   std::mutex ring_mutex_;
   std::condition_variable ring_cv_;
 
@@ -1754,6 +1793,7 @@ uint64_t SwapsPresented() { return g_swaps_presented.load(std::memory_order_rela
 
 std::unique_ptr<rex::system::IGraphicsSystem> CreateGraphicsSystem() {
   mercs2_InitNativeLookups();
+  mercs2_InitNativeGuestKernels();
   return std::make_unique<NativeGraphicsSystem>();
 }
 

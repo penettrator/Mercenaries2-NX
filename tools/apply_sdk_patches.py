@@ -213,3 +213,26 @@ elif not all(alpha_markers):
     raise RuntimeError('Partial native alpha-compare SDK patch; inspect before building')
 
 # Pass14: priority experiment REJECTED; its export is kept only for history.
+
+# [SHARED] Opt-in XMA per-context reusable AVFrame buffer (K1).
+xma_header = SDK_REPO / 'sdk/include/rex/audio/xma/context.h'
+xma_source = SDK_REPO / 'sdk/src/audio/xma_context.cpp'
+xma_markers = ['reusable_frame_buf_' in xma_header.read_text(),
+               'xma_reuse_frame_buffer' in xma_source.read_text()]
+if not any(xma_markers):
+    patch = ROOT / 'tools/patches/switch-xma-reusable-frame-buffer.patch'
+    subprocess.run(['git', 'apply', '--check', str(patch)], cwd=SDK_REPO, check=True)
+    subprocess.run(['git', 'apply', str(patch)], cwd=SDK_REPO, check=True)
+    print('Added opt-in XMA reusable frame buffer (K1)')
+elif not all(xma_markers):
+    raise RuntimeError('Partial XMA reusable frame buffer SDK patch; inspect before building')
+print('Opt-in XMA reusable frame buffer present')
+
+# [SHARED] Opt-in ARM64 NEON vqtbl2q_u8 implementation for simde_mm_perm_epi8_ (C2).
+vmx_hdr = SDK_REPO / 'sdk/include/rex/ppc/intrinsics.h'
+if 'MERCENARIES2_ARM_VMX' not in vmx_hdr.read_text():
+    patch = ROOT / 'tools/patches/switch-arm64-vmx-intrinsics.patch'
+    subprocess.run(['git', 'apply', '--check', str(patch)], cwd=SDK_REPO, check=True)
+    subprocess.run(['git', 'apply', str(patch)], cwd=SDK_REPO, check=True)
+    print('Added opt-in ARM64 VMX permute intrinsic (C2)')
+print('Opt-in ARM64 VMX permute intrinsic present')
